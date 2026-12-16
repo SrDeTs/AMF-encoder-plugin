@@ -17,7 +17,10 @@
 #include <AMF/core/Surface.h>
 
 #include "amf_settings.h"
+#include "color_info.h"
+#include "dts_generator.h"
 #include "encoder_info.h"
+#include "row_worker_pool.h"
 #include "wrapper/plugin_api.h"
 
 namespace IOPlugin {
@@ -43,6 +46,18 @@ class AMFEncoder : public IPluginCodecRef, private amf::AMFSurfaceObserver {
         bool keyFrame{};
     };
 
+    // Quality features that can be dropped one by one when a driver refuses
+    // them, so an export never fails just because an optional tool is missing.
+    struct Tuning {
+        RateControl rateControl{RateControl::CQP};
+        bool preAnalysis{false};
+        int32_t lookahead{0};
+        AdaptiveQuantization adaptiveQuantization{AdaptiveQuantization::Off};
+        int32_t bFrames{0};
+        bool preEncode{false};
+        bool operator==(const Tuning&) const = default;
+    };
+
     struct SurfaceSlot {
         std::vector<uint8_t> bytes;
         amf::AMFSurface* activeSurface{nullptr};
@@ -50,6 +65,10 @@ class AMFEncoder : public IPluginCodecRef, private amf::AMFSurfaceObserver {
     };
 
     StatusCode ConfigureEncoder(HostBufferRef* buffer, uint32_t frameRateNum, uint32_t frameRateDen);
+    std::vector<Tuning> BuildTuningAttempts() const;
+    AMF_RESULT ApplyProperties(const Tuning& tuning, uint32_t frameRateNum, uint32_t frameRateDen,
+                               std::string& failedProperty);
+    void DestroyEncoderComponent();
     StatusCode CopyInputFrame(HostBufferRef* buffer, amf::AMFSurfacePtr& surface);
     StatusCode InitializeSurfacePool(HostBufferRef* errorBuffer);
     StatusCode AcquireSurface(HostBufferRef* errorBuffer, amf::AMFSurfacePtr& surface);
@@ -82,7 +101,9 @@ class AMFEncoder : public IPluginCodecRef, private amf::AMFSurfaceObserver {
     std::mutex processMutex{};
     std::mutex surfaceMutex{};
     std::condition_variable surfaceAvailable{};
-    std::vector<SurfaceSlot> surfacePool{};
+    std::vector<std::unique_ptr<SurfaceSlot>> surfacePool{};
+    size_t surfaceBytes{0};
+    size_t maxSurfaceSlots{0};
     int surfacePitch{0};
 
     std::thread outputThread{};
@@ -91,6 +112,7 @@ class AMFEncoder : public IPluginCodecRef, private amf::AMFSurfaceObserver {
     mutable std::mutex outputMutex{};
     std::condition_variable outputAvailable{};
     std::deque<EncodedPacket> pendingPackets{};
+    DtsGenerator dtsGenerator{};
     std::string outputError{};
     bool outputEof{false};
 
@@ -100,6 +122,9 @@ class AMFEncoder : public IPluginCodecRef, private amf::AMFSurfaceObserver {
     bool shift10BitSamples{false};
     int width{0};
     int height{0};
+    ColorInfo colorInfo{};
+    Tuning activeTuning{};
+    std::unique_ptr<RowWorkerPool> rowWorkers{};
 };
 
 }

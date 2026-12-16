@@ -8,12 +8,12 @@ const EncoderDescriptor H264AMFEncoder::descriptor = {
     .fourCC = MakeFourCC('a', 'v', 'c', '1'),
     .amfComponent = AMFVideoEncoderVCE_AVC,
     .settingsId = "h264",
-    .rateControls = static_cast<int32_t>(RateControl::CQP) | static_cast<int32_t>(RateControl::VBR) |
-                    static_cast<int32_t>(RateControl::CBR),
+    .rateControls = kAllRateControls,
     .qualityMin = 0,
     .qualityDefault = 20,
     .qualityMax = 51,
-    .defaultPreset = 1,
+    .defaultPreset = 3,  // High Quality
+    .maxBFrames = 3,
     .presets = {{3, "High Quality"}, {0, "Quality"}, {1, "Balanced"}, {2, "Speed"}},
     .formats =
         {

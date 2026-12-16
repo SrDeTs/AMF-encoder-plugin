@@ -21,7 +21,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 Configuration defaults to `Release`, requires CMake 3.20+, and locates the
-system AMF headers and `libamfrt64.so.1`. The build produces
+system AMF headers. `libamfrt64.so.1` is loaded with `dlopen` at export time. The build produces
 `build/amf_encoder_plugin.dvcp` and a complete bundle under
 `build/amf_encoder_plugin.dvcp.bundle/`.
 Use `git diff --check` before submitting changes to catch whitespace errors.

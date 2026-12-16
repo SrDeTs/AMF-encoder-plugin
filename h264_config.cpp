@@ -38,6 +38,55 @@ uint32_t ReadU32(const uint8_t* data) {
            (static_cast<uint32_t>(data[2]) << 8) | static_cast<uint32_t>(data[3]);
 }
 
+// Reads the fields of an H.264 SPS that avcC repeats for High profiles.
+bool ReadHighProfileSpsFields(const std::vector<uint8_t>& sps, uint32_t& chromaFormat, uint32_t& lumaBitDepthMinus8,
+                              uint32_t& chromaBitDepthMinus8) {
+    std::vector<uint8_t> rbsp;
+    rbsp.reserve(sps.size());
+    int zeros = 0;
+    for (size_t index = 1; index < sps.size(); ++index) {  // skip the NAL header
+        const uint8_t byte = sps[index];
+        if (zeros >= 2 && byte == 3) {  // emulation_prevention_three_byte
+            zeros = 0;
+            continue;
+        }
+        zeros = byte == 0 ? zeros + 1 : 0;
+        rbsp.push_back(byte);
+    }
+
+    size_t bit = 0;
+    bool overrun = false;
+    const auto readBit = [&]() -> uint32_t {
+        if (bit >= rbsp.size() * 8) {
+            overrun = true;
+            return 0;
+        }
+        const uint32_t value = (rbsp[bit / 8] >> (7 - bit % 8)) & 1U;
+        ++bit;
+        return value;
+    };
+    const auto readUe = [&]() -> uint32_t {
+        int leadingZeros = 0;
+        while (!overrun && readBit() == 0) {
+            if (++leadingZeros > 31) {
+                overrun = true;
+                return 0;
+            }
+        }
+        uint32_t value = 0;
+        for (int index = 0; index < leadingZeros; ++index) value = (value << 1) | readBit();
+        return (1U << leadingZeros) - 1 + value;
+    };
+
+    bit = 24;  // profile_idc, constraint flags, level_idc (NAL header already skipped)
+    readUe();  // seq_parameter_set_id
+    chromaFormat = readUe();
+    if (chromaFormat == 3) readBit();  // separate_colour_plane_flag
+    lumaBitDepthMinus8 = readUe();
+    chromaBitDepthMinus8 = readUe();
+    return !overrun && chromaFormat <= 3 && lumaBitDepthMinus8 <= 6 && chromaBitDepthMinus8 <= 6;
+}
+
 bool IsLengthPrefixedSample(const uint8_t* data, const size_t size) {
     size_t offset = 0;
     while (offset < size) {
@@ -132,6 +181,24 @@ bool BuildH264DecoderConfigurationRecord(const uint8_t* data, const size_t size,
         AppendU16(output, static_cast<uint16_t>(nalu.size()));
         output.insert(output.end(), nalu.begin(), nalu.end());
     }
+
+    // ISO/IEC 14496-15: High, High 10, High 4:2:2 and High 4:4:4 records carry
+    // the chroma format and bit depths after the PPS list.
+    const uint8_t profileIdc = firstSps[1];
+    if (profileIdc == 100 || profileIdc == 110 || profileIdc == 122 || profileIdc == 144) {
+        uint32_t chromaFormat = 1;
+        uint32_t lumaBitDepthMinus8 = 0;
+        uint32_t chromaBitDepthMinus8 = 0;
+        if (!ReadHighProfileSpsFields(firstSps, chromaFormat, lumaBitDepthMinus8, chromaBitDepthMinus8)) {
+            output.clear();
+            error = "H.264 High profile SPS could not be parsed";
+            return false;
+        }
+        output.push_back(static_cast<uint8_t>(0xfc | chromaFormat));
+        output.push_back(static_cast<uint8_t>(0xf8 | lumaBitDepthMinus8));
+        output.push_back(static_cast<uint8_t>(0xf8 | chromaBitDepthMinus8));
+        output.push_back(0);  // numOfSequenceParameterSetExt
+    }
     return true;
 }
 
@@ -160,15 +227,18 @@ bool ConvertH264SampleToLengthPrefixed(const uint8_t* data, const size_t size, s
         const size_t naluStart = start + prefixSize;
         size_t nextPrefixSize = 0;
         const size_t next = FindStartCode(data, size, naluStart, nextPrefixSize);
-        if (naluStart < next) {
-            const size_t naluSize = next - naluStart;
+        size_t naluEnd = next;
+        // trailing_zero_8bits belong to the byte stream, not to the NAL unit.
+        while (naluEnd > naluStart && data[naluEnd - 1] == 0) --naluEnd;
+        if (naluStart < naluEnd) {
+            const size_t naluSize = naluEnd - naluStart;
             if (naluSize > std::numeric_limits<uint32_t>::max()) {
                 output.clear();
                 error = "H.264 encoded NAL unit is too large";
                 return false;
             }
             AppendU32(output, static_cast<uint32_t>(naluSize));
-            output.insert(output.end(), data + naluStart, data + next);
+            output.insert(output.end(), data + naluStart, data + naluEnd);
         }
         start = next;
         prefixSize = nextPrefixSize;
