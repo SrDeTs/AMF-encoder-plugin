@@ -13,7 +13,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_path(AMF_INCLUDE_DIR NAMES AMF/core/Factory.h REQUIRED)
-find_library(AMF_RUNTIME_LIBRARY NAMES amfrt64 REQUIRED)
+find_package(Threads REQUIRED)
 
 set(PLUGIN_BUNDLE_DIR "${CMAKE_BINARY_DIR}/amf_encoder_plugin.dvcp.bundle/Contents/Linux-x86-64")
 
@@ -22,10 +22,21 @@ add_subdirectory(wrapper)
 add_library(amf_encoder_plugin SHARED
     amf_encoder.cpp
     amf_encoder.h
+    amf_runtime.cpp
+    amf_runtime.h
     amf_settings.cpp
     amf_settings.h
     av1_amf_encoder.cpp
     av1_amf_encoder.h
+    av1_config.cpp
+    av1_config.h
+    codec_levels.cpp
+    codec_levels.h
+    color_info.cpp
+    color_info.h
+    color_info_host.cpp
+    dts_generator.cpp
+    dts_generator.h
     encoder_info.h
     h264_config.cpp
     h264_config.h
@@ -39,6 +50,8 @@ add_library(amf_encoder_plugin SHARED
     plugin.h
     rgb16_to_p010.cpp
     rgb16_to_p010.h
+    row_worker_pool.cpp
+    row_worker_pool.h
 )
 
 target_compile_definitions(amf_encoder_plugin PRIVATE __STDC_CONSTANT_MACROS)
@@ -48,7 +61,9 @@ target_include_directories(amf_encoder_plugin PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/wrapper"
 )
 target_include_directories(amf_encoder_plugin SYSTEM PRIVATE "${AMF_INCLUDE_DIR}")
-target_link_libraries(amf_encoder_plugin PRIVATE host_plugin "${AMF_RUNTIME_LIBRARY}")
+# The AMF runtime (libamfrt64.so.1) is loaded with dlopen when an export starts,
+# so the plugin loads in Resolve even when AMF is missing and can report why.
+target_link_libraries(amf_encoder_plugin PRIVATE host_plugin Threads::Threads ${CMAKE_DL_LIBS})
 
 set_target_properties(amf_encoder_plugin PROPERTIES
     PREFIX ""
@@ -72,27 +87,19 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif ()
 
 if (BUILD_TESTING)
-    add_executable(rgb16_to_p010_test
-        tests/rgb16_to_p010_test.cpp
-        rgb16_to_p010.cpp
-    )
-    target_include_directories(rgb16_to_p010_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_options(rgb16_to_p010_test PRIVATE -Wall -Wextra -Wpedantic)
-    add_test(NAME rgb16_to_p010 COMMAND rgb16_to_p010_test)
+    function(add_unit_test name)
+        add_executable(${name}_test tests/${name}_test.cpp ${ARGN})
+        target_include_directories(${name}_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        target_compile_options(${name}_test PRIVATE -Wall -Wextra -Wpedantic)
+        target_link_libraries(${name}_test PRIVATE Threads::Threads)
+        add_test(NAME ${name} COMMAND ${name}_test)
+    endfunction()
 
-    add_executable(hevc_config_test
-        tests/hevc_config_test.cpp
-        hevc_config.cpp
-    )
-    target_include_directories(hevc_config_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_options(hevc_config_test PRIVATE -Wall -Wextra -Wpedantic)
-    add_test(NAME hevc_config COMMAND hevc_config_test)
-
-    add_executable(h264_config_test
-        tests/h264_config_test.cpp
-        h264_config.cpp
-    )
-    target_include_directories(h264_config_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_compile_options(h264_config_test PRIVATE -Wall -Wextra -Wpedantic)
-    add_test(NAME h264_config COMMAND h264_config_test)
+    add_unit_test(rgb16_to_p010 rgb16_to_p010.cpp row_worker_pool.cpp)
+    add_unit_test(hevc_config hevc_config.cpp)
+    add_unit_test(h264_config h264_config.cpp)
+    add_unit_test(av1_config av1_config.cpp)
+    add_unit_test(codec_levels codec_levels.cpp)
+    add_unit_test(dts_generator dts_generator.cpp)
+    add_unit_test(color_info color_info.cpp)
 endif ()

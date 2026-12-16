@@ -18,11 +18,18 @@ constexpr uint32_t MakeFourCC(char a, char b, char c, char d) {
 
 static_assert(MakeFourCC('a', 'v', 'c', '1') == 0x61766331U);
 
+// Values are bit flags so a descriptor can list the modes it supports, and are
+// stored in Resolve presets, so existing values must never change.
 enum class RateControl : int32_t {
     CQP = 1,
-    VBR = 2,
+    VBR = 2,     // peak constrained VBR
     CBR = 4,
+    QVBR = 8,    // quality VBR: constant quality with a bit rate cap
+    HQVBR = 16,  // high quality VBR (uses pre-encode)
+    HQCBR = 32,  // high quality CBR (uses pre-encode)
 };
+
+constexpr int32_t kAllRateControls = 1 | 2 | 4 | 8 | 16 | 32;
 
 struct EncoderFormat {
     const char* name{};
@@ -52,6 +59,8 @@ struct EncoderDescriptor {
     int32_t qualityDefault{20};
     int32_t qualityMax{51};
     int32_t defaultPreset{};
+    // Highest number of consecutive B-frames the encoder exposes (0 = none).
+    int32_t maxBFrames{0};
     std::vector<PresetOption> presets{};
     std::vector<EncoderFormat> formats{};
     std::vector<std::string> containers{};

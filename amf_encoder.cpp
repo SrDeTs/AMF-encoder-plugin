@@ -1,6 +1,7 @@
 #include "amf_encoder.h"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <exception>
@@ -10,11 +11,15 @@
 #include <thread>
 #include <vector>
 
+#include <AMF/components/ColorSpace.h>
+#include <AMF/components/PreAnalysis.h>
+
+#include "amf_runtime.h"
+#include "av1_config.h"
+#include "codec_levels.h"
 #include "h264_config.h"
 #include "hevc_config.h"
 #include "rgb16_to_p010.h"
-
-extern "C" AMF_RESULT AMF_CDECL_CALL AMFInit(amf_uint64 version, amf::AMFFactory** factory);
 
 namespace IOPlugin {
 
@@ -36,9 +41,64 @@ bool IsH264(const EncoderDescriptor& descriptor) {
     return descriptor.fourCC == MakeFourCC('a', 'v', 'c', '1');
 }
 
-constexpr size_t kSurfacePoolSize = 6;
+// Host buffers allocated up front. More are added on demand, up to the number
+// the encoder can hold at once (look-ahead and B-frames keep frames queued).
+constexpr size_t kInitialSurfaceSlots = 6;
+constexpr size_t kSurfaceSlotSlack = 4;
+constexpr size_t kMaximumSurfaceSlots = 48;
 constexpr auto kSurfaceWaitTimeout = std::chrono::seconds(5);
-constexpr auto kDrainTimeout = std::chrono::seconds(30);
+constexpr auto kDrainTimeout = std::chrono::seconds(60);
+
+std::string Narrow(const wchar_t* text) {
+    std::string result;
+    for (; text != nullptr && *text != 0; ++text) result.push_back(*text < 128 ? static_cast<char>(*text) : '?');
+    return result;
+}
+
+// Sets encoder properties. A failed required property stops the attempt; an
+// optional one (quality tools, colour tags, levels) is logged and skipped so
+// older drivers still export.
+class PropertyWriter final {
+   public:
+    explicit PropertyWriter(amf::AMFComponent* component) : component(component) {}
+
+    template <typename T>
+    void Required(const wchar_t* name, const T& value) {
+        if (result != AMF_OK) return;
+        const AMF_RESULT status = component->SetProperty(name, value);
+        if (status != AMF_OK) {
+            result = status;
+            failed = Narrow(name);
+        }
+    }
+
+    template <typename T>
+    void Optional(const wchar_t* name, const T& value) {
+        if (result != AMF_OK) return;
+        const AMF_RESULT status = component->SetProperty(name, value);
+        if (status != AMF_OK) {
+            g_Log(logLevelWarn, "AMF encoder: optional property %s not accepted (AMF result %d)",
+                  Narrow(name).c_str(), static_cast<int>(status));
+        }
+    }
+
+    AMF_RESULT Result() const { return result; }
+    const std::string& FailedProperty() const { return failed; }
+
+   private:
+    amf::AMFComponent* component;
+    AMF_RESULT result{AMF_OK};
+    std::string failed;
+};
+
+void ShiftTo10BitMsb(const uint8_t* source, uint8_t* destination, const size_t samples) {
+    for (size_t index = 0; index < samples; ++index) {
+        uint16_t sample = 0;
+        std::memcpy(&sample, source + index * 2, sizeof(sample));
+        sample = static_cast<uint16_t>(std::min<uint16_t>(sample, 1023) << 6);
+        std::memcpy(destination + index * 2, &sample, sizeof(sample));
+    }
+}
 
 }  // namespace
 
@@ -59,13 +119,7 @@ StatusCode AMFEncoder::SetError(HostBufferRef* buffer, const StatusCode status, 
 
 void AMFEncoder::ReleaseResources() {
     StopOutputThread();
-    if (encoder != nullptr) {
-        encoder->Terminate();
-    }
-    if (encoder != nullptr) {
-        encoder->Release();
-        encoder = nullptr;
-    }
+    DestroyEncoderComponent();
     if (context != nullptr) {
         context->Terminate();
         context->Release();
@@ -81,6 +135,8 @@ void AMFEncoder::ReleaseResources() {
     }
     outputFailed = false;
     drainRequested = false;
+    dtsGenerator.Reset(0);
+    activeTuning = Tuning{};
     inputLayoutLogged = false;
     inputAlignmentKnown = false;
     shift10BitSamples = false;
@@ -130,7 +186,8 @@ StatusCode AMFEncoder::RegisterCodecs(HostListRef* list, const EncoderDescriptor
         const uint32_t direction = dirEncode;
         const uint8_t hardwareAcceleration = 1;
         const uint8_t dataRange[] = {0, 1};
-        const uint32_t temporalReordering = 0;
+        // Upper bound; DoOpen reports the B-frame count actually used.
+        const uint32_t temporalReordering = static_cast<uint32_t>(std::max(descriptor.maxBFrames, 0));
         const uint32_t bitDepth = static_cast<uint32_t>(format.bitDepth);
         const uint32_t sampleBits = format.sampleBits != 0 ? format.sampleBits : static_cast<uint32_t>(format.bitDepth);
         const uint8_t fields = fieldProgressive | fieldTop | fieldBottom;
@@ -175,19 +232,138 @@ StatusCode AMFEncoder::GetEncoderSettings(HostPropertyCollectionRef* values, Hos
     return settings.AppendTo(settingsList);
 }
 
-StatusCode AMFEncoder::ConfigureEncoder(HostBufferRef* buffer, const uint32_t frameRateNum, const uint32_t frameRateDen) {
-    if (encoder == nullptr || settings == nullptr) return errInvalidOperation;
+std::vector<AMFEncoder::Tuning> AMFEncoder::BuildTuningAttempts() const {
+    Tuning full;
+    full.rateControl = settings->GetRateControl();
+    const bool cqp = full.rateControl == RateControl::CQP;
+    // Pre-analysis and AQ steer the rate control; with a fixed QP they do nothing.
+    full.preAnalysis = settings->GetPreAnalysis() && !cqp;
+    full.lookahead = full.preAnalysis ? settings->GetLookahead() : 0;
+    full.adaptiveQuantization = cqp ? AdaptiveQuantization::Off : settings->GetAdaptiveQuantization();
+    full.bFrames = IsH264(descriptor) ? settings->GetBFrames() : 0;
+    full.preEncode = !cqp;
 
+    // Second try: keep the rate control the user picked, drop the tools that
+    // need newer firmware (pre-analysis, look-ahead, B-frames, pre-encode).
+    Tuning reduced = full;
+    reduced.preAnalysis = false;
+    reduced.lookahead = 0;
+    reduced.bFrames = 0;
+    reduced.preEncode = false;
+    if (reduced.adaptiveQuantization == AdaptiveQuantization::SpatialTemporal) {
+        reduced.adaptiveQuantization = AdaptiveQuantization::Spatial;
+    }
+
+    // Last try: the rate controls every VCN generation has, like version 0.1.0.
+    Tuning basic = reduced;
+    basic.adaptiveQuantization = AdaptiveQuantization::Off;
+    switch (basic.rateControl) {
+        case RateControl::QVBR: basic.rateControl = RateControl::CQP; break;
+        case RateControl::HQVBR: basic.rateControl = RateControl::VBR; break;
+        case RateControl::HQCBR: basic.rateControl = RateControl::CBR; break;
+        default: break;
+    }
+
+    std::vector<Tuning> attempts{full};
+    if (!(reduced == full)) attempts.push_back(reduced);
+    if (!(basic == attempts.back())) attempts.push_back(basic);
+    return attempts;
+}
+
+AMF_RESULT AMFEncoder::ApplyProperties(const Tuning& tuning, const uint32_t frameRateNum, const uint32_t frameRateDen,
+                                       std::string& failedProperty) {
     const EncoderFormat& format = descriptor.formats[formatIndex];
     const bool av1 = IsAv1(descriptor);
     const bool hevc = IsHevc(descriptor);
+    PropertyWriter writer(encoder);
+
     const AMFSize frameSize = AMFConstructSize(width, height);
     const AMFRate frameRate = AMFConstructRate(frameRateNum, frameRateDen);
-    const amf_int64 quality = settings->GetQualityFactor();
+    const double fps = static_cast<double>(frameRateNum) / static_cast<double>(frameRateDen);
+    const amf_int64 gopSize =
+        std::clamp<amf_int64>(std::llround(fps * settings->GetKeyframeSeconds()), 1, 1000);
+    const RateControl rc = tuning.rateControl;
+    const bool cqp = rc == RateControl::CQP;
     const amf_int64 targetBitrate = settings->GetBitRate();
-    const amf_int64 peakBitrate = settings->GetRateControl() == RateControl::CBR ? targetBitrate : settings->GetMaxBitRate();
+    const amf_int64 maxBitrate = settings->GetMaxBitRate();
+    amf_int64 peakBitrate = maxBitrate;
+    amf_int64 averageBitrate = targetBitrate;
+    if (rc == RateControl::CBR || rc == RateControl::HQCBR) peakBitrate = targetBitrate;
+    if (rc == RateControl::QVBR) averageBitrate = maxBitrate;  // QVBR: quality level decides, the cap limits
     const amf_int64 bufferSize = settings->GetBufferSize();
-    AMF_RESULT result = AMF_OK;
+    const int64_t levelBitrate = cqp ? 0 : peakBitrate;
+
+    // When the plugin fell back from Quality VBR to constant QP, reuse the
+    // quality level as the QP (AV1 Q index is roughly 5x the QP scale).
+    amf_int64 quality = settings->GetQualityFactor();
+    if (settings->GetRateControl() == RateControl::QVBR && cqp) {
+        quality = av1 ? std::clamp<amf_int64>(settings->GetQvbrQuality() * 5, 1, 255) : settings->GetQvbrQuality();
+    }
+    const amf_int64 qvbrQuality = settings->GetQvbrQuality();
+    const bool spatialAq = tuning.adaptiveQuantization != AdaptiveQuantization::Off;
+    const bool temporalAq =
+        tuning.adaptiveQuantization == AdaptiveQuantization::SpatialTemporal && tuning.lookahead > 0;
+
+    // Colour description written into the bitstream (VUI / sequence header).
+    amf_int64 colorProfile = AMF_VIDEO_CONVERTER_COLOR_PROFILE_UNKNOWN;
+    switch (colorInfo.matrix) {
+        case 1:
+            colorProfile = colorInfo.fullRange ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+                                               : AMF_VIDEO_CONVERTER_COLOR_PROFILE_709;
+            break;
+        case 5:
+        case 6:
+            colorProfile = colorInfo.fullRange ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601
+                                               : AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+            break;
+        case 9:
+        case 10:
+            colorProfile = colorInfo.fullRange ? AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020
+                                               : AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020;
+            break;
+        default: break;
+    }
+    const amf_int64 transfer = colorInfo.transfer;
+    const amf_int64 primaries = colorInfo.primaries;
+
+    amf::AMFBufferPtr hdrMetadata;
+    if (colorInfo.IsHdr() && (colorInfo.hasMasteringDisplay || colorInfo.hasContentLight) && context != nullptr &&
+        context->AllocBuffer(amf::AMF_MEMORY_HOST, sizeof(AMFHDRMetadata), &hdrMetadata) == AMF_OK &&
+        hdrMetadata != nullptr) {
+        AMFHDRMetadata metadata{};
+        const auto chromaticity = [](const double value) {
+            return static_cast<amf_uint16>(std::clamp(std::lround(value * 50000.0), 0L, 50000L));
+        };
+        const auto luminance = [](const double value) {
+            return static_cast<amf_uint32>(std::clamp(std::llround(value * 10000.0), 0LL, 0xffffffffLL));
+        };
+        if (colorInfo.hasMasteringDisplay) {
+            metadata.redPrimary[0] = chromaticity(colorInfo.displayPrimaries[0][0]);
+            metadata.redPrimary[1] = chromaticity(colorInfo.displayPrimaries[0][1]);
+            metadata.greenPrimary[0] = chromaticity(colorInfo.displayPrimaries[1][0]);
+            metadata.greenPrimary[1] = chromaticity(colorInfo.displayPrimaries[1][1]);
+            metadata.bluePrimary[0] = chromaticity(colorInfo.displayPrimaries[2][0]);
+            metadata.bluePrimary[1] = chromaticity(colorInfo.displayPrimaries[2][1]);
+            metadata.whitePoint[0] = chromaticity(colorInfo.whitePoint[0]);
+            metadata.whitePoint[1] = chromaticity(colorInfo.whitePoint[1]);
+            metadata.maxMasteringLuminance = luminance(colorInfo.maxLuminance);
+            metadata.minMasteringLuminance = luminance(colorInfo.minLuminance);
+        }
+        metadata.maxContentLightLevel = colorInfo.maxCll;
+        metadata.maxFrameAverageLightLevel = colorInfo.maxFall;
+        std::memcpy(hdrMetadata->GetNative(), &metadata, sizeof(metadata));
+    } else {
+        hdrMetadata = nullptr;
+    }
+
+    const auto applyPreAnalysis = [&]() {
+        if (!tuning.preAnalysis) return;
+        writer.Optional(AMF_PA_LOOKAHEAD_BUFFER_DEPTH, amf_int64(tuning.lookahead));
+        writer.Optional(AMF_PA_SCENE_CHANGE_DETECTION_ENABLE, true);
+        writer.Optional(AMF_PA_PAQ_MODE, amf_int64(spatialAq ? AMF_PA_PAQ_MODE_CAQ : AMF_PA_PAQ_MODE_NONE));
+        if (spatialAq) writer.Optional(AMF_PA_CAQ_STRENGTH, amf_int64(AMF_PA_CAQ_STRENGTH_MEDIUM));
+        writer.Optional(AMF_PA_TAQ_MODE, amf_int64(temporalAq ? AMF_PA_TAQ_MODE_1 : AMF_PA_TAQ_MODE_NONE));
+    };
 
     if (av1) {
         const amf_int64 presetValues[] = {AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_HIGH_QUALITY,
@@ -195,32 +371,51 @@ StatusCode AMFEncoder::ConfigureEncoder(HostBufferRef* buffer, const uint32_t fr
                                            AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED,
                                            AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED};
         const int32_t preset = std::clamp(settings->GetPreset(), 0, 3);
-        result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_USAGE, amf_int64(settings->GetUsage()));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, amf_int64(10));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMESIZE, frameSize);
-        if (result == AMF_OK) result = encoder->SetProperty(
-            AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
-            amf_int64(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, amf_int64(format.bitDepth));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, presetValues[preset]);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMERATE, frameRate);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
-                                                              amf_int64(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED));
-        if (settings->GetRateControl() == RateControl::CQP) {
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
-                                                                  amf_int64(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CONSTANT_QP));
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTRA, quality);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER, quality);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER_B, quality);
+        writer.Required(AMF_VIDEO_ENCODER_AV1_USAGE, amf_int64(settings->GetUsage()));
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, amf_int64(10));
+        writer.Required(AMF_VIDEO_ENCODER_AV1_FRAMESIZE, frameSize);
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE,
+                        amf_int64(AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS));
+        writer.Required(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, amf_int64(format.bitDepth));
+        writer.Required(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, presetValues[preset]);
+        writer.Required(AMF_VIDEO_ENCODER_AV1_FRAMERATE, frameRate);
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_LEVEL, amf_int64(SelectAv1Level(width, height, fps, levelBitrate)));
+        writer.Required(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE,
+                        amf_int64(AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE_KEY_FRAME_ALIGNED));
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, gopSize);
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PROFILE, colorProfile);
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_OUTPUT_TRANSFER_CHARACTERISTIC, transfer);
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_OUTPUT_COLOR_PRIMARIES, primaries);
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_OUTPUT_FULL_RANGE_COLOR, colorInfo.fullRange);
+        if (hdrMetadata != nullptr) writer.Optional(AMF_VIDEO_ENCODER_AV1_INPUT_HDR_METADATA, hdrMetadata);
+
+        if (cqp) {
+            writer.Required(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
+                            amf_int64(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CONSTANT_QP));
+            writer.Required(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTRA, quality);
+            writer.Required(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER, quality);
+            writer.Optional(AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER_B, quality);
         } else {
-            const amf_int64 mode = settings->GetRateControl() == RateControl::CBR
-                                       ? AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR
-                                       : AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD, mode);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, targetBitrate);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, peakBitrate);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, bufferSize);
+            amf_int64 mode = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
+            switch (rc) {
+                case RateControl::CBR: mode = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR; break;
+                case RateControl::QVBR: mode = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_QUALITY_VBR; break;
+                case RateControl::HQVBR: mode = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR; break;
+                case RateControl::HQCBR: mode = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR; break;
+                default: break;
+            }
+            writer.Required(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD, mode);
+            if (rc == RateControl::QVBR) writer.Required(AMF_VIDEO_ENCODER_AV1_QVBR_QUALITY_LEVEL, qvbrQuality);
+            writer.Required(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, averageBitrate);
+            writer.Required(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, peakBitrate);
+            writer.Required(AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, bufferSize);
+            writer.Optional(AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE, tuning.preEncode);
+            writer.Optional(AMF_VIDEO_ENCODER_AV1_AQ_MODE,
+                            amf_int64(spatialAq && !tuning.preAnalysis ? AMF_VIDEO_ENCODER_AV1_AQ_MODE_CAQ
+                                                                       : AMF_VIDEO_ENCODER_AV1_AQ_MODE_NONE));
         }
+        writer.Optional(AMF_VIDEO_ENCODER_AV1_PRE_ANALYSIS_ENABLE, tuning.preAnalysis);
+        applyPreAnalysis();
     } else if (hevc) {
         const amf_int64 presetValues[] = {AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY,
                                            AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED,
@@ -229,68 +424,169 @@ StatusCode AMFEncoder::ConfigureEncoder(HostBufferRef* buffer, const uint32_t fr
         const int32_t preset = std::clamp(settings->GetPreset(), 0, 3);
         const amf_int64 profile = format.bitDepth > 8 ? AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10
                                                        : AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN;
-        result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, amf_int64(settings->GetUsage()));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, amf_int64(10));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, frameSize);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, profile);
-        if (result == AMF_OK) {
-            result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, amf_int64(format.bitDepth));
-        }
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, presetValues[preset]);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, frameRate);
-        if (result == AMF_OK) {
-            result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
-                                          amf_int64(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_SUPPRESSED));
-        }
-        if (settings->GetRateControl() == RateControl::CQP) {
-            if (result == AMF_OK) {
-                result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
-                                              amf_int64(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP));
-            }
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QP_I, quality);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QP_P, quality);
+        const HevcLevel level = SelectHevcLevel(width, height, fps, levelBitrate);
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_USAGE, amf_int64(settings->GetUsage()));
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, amf_int64(10));
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, frameSize);
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_PROFILE, profile);
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_TIER, amf_int64(level.highTier ? AMF_VIDEO_ENCODER_HEVC_TIER_HIGH
+                                                                              : AMF_VIDEO_ENCODER_HEVC_TIER_MAIN));
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL, amf_int64(level.levelIdc));
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, amf_int64(format.bitDepth));
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, presetValues[preset]);
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, frameRate);
+        writer.Required(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
+                        amf_int64(AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE_SUPPRESSED));
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, gopSize);
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, amf_int64(1));
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_INSERT_AUD, false);
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, colorProfile);
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, transfer);
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, primaries);
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_OUTPUT_FULL_RANGE_COLOR, colorInfo.fullRange);
+        if (hdrMetadata != nullptr) writer.Optional(AMF_VIDEO_ENCODER_HEVC_INPUT_HDR_METADATA, hdrMetadata);
+
+        if (cqp) {
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+                            amf_int64(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP));
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_QP_I, quality);
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_QP_P, quality);
         } else {
-            const amf_int64 mode = settings->GetRateControl() == RateControl::CBR
-                                       ? AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR
-                                       : AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, mode);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, targetBitrate);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, peakBitrate);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, bufferSize);
+            amf_int64 mode = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
+            switch (rc) {
+                case RateControl::CBR: mode = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR; break;
+                case RateControl::QVBR: mode = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR; break;
+                case RateControl::HQVBR: mode = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR; break;
+                case RateControl::HQCBR: mode = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR; break;
+                default: break;
+            }
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, mode);
+            if (rc == RateControl::QVBR) writer.Required(AMF_VIDEO_ENCODER_HEVC_QVBR_QUALITY_LEVEL, qvbrQuality);
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, averageBitrate);
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, peakBitrate);
+            writer.Required(AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, bufferSize);
+            writer.Optional(AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE, tuning.preEncode);
+            writer.Optional(AMF_VIDEO_ENCODER_HEVC_ENABLE_VBAQ, spatialAq && !tuning.preAnalysis);
         }
+        writer.Optional(AMF_VIDEO_ENCODER_HEVC_PRE_ANALYSIS_ENABLE, tuning.preAnalysis);
+        applyPreAnalysis();
     } else {
         const amf_int64 presetValues[] = {AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY,
                                            AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED,
                                            AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED,
                                            AMF_VIDEO_ENCODER_QUALITY_PRESET_HIGH_QUALITY};
         const int32_t preset = std::clamp(settings->GetPreset(), 0, 3);
-        result = encoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, amf_int64(settings->GetUsage()));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, amf_int64(10));
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, frameSize);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET, presetValues[preset]);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, frameRate);
-        if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, amf_int64(0));
-        if (settings->GetRateControl() == RateControl::CQP) {
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
-                                                                  amf_int64(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP));
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_QP_I, quality);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_QP_P, quality);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_QP_B, quality);
-        } else {
-            const amf_int64 mode = settings->GetRateControl() == RateControl::CBR
-                                       ? AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR
-                                       : AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, mode);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, targetBitrate);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, peakBitrate);
-            if (result == AMF_OK) result = encoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, bufferSize);
-        }
-    }
-    if (result != AMF_OK) return SetError(buffer, errInvalidParam, "Could not configure AMF encoder: " + ResultText(result));
+        writer.Required(AMF_VIDEO_ENCODER_USAGE, amf_int64(settings->GetUsage()));
+        writer.Optional(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, amf_int64(10));
+        writer.Required(AMF_VIDEO_ENCODER_FRAMESIZE, frameSize);
+        // High profile adds the 8x8 transform and better entropy coding; the
+        // encoder default is Main.
+        writer.Optional(AMF_VIDEO_ENCODER_PROFILE, amf_int64(AMF_VIDEO_ENCODER_PROFILE_HIGH));
+        writer.Optional(AMF_VIDEO_ENCODER_PROFILE_LEVEL,
+                        amf_int64(SelectH264Level(width, height, fps, levelBitrate)));
+        writer.Required(AMF_VIDEO_ENCODER_QUALITY_PRESET, presetValues[preset]);
+        writer.Required(AMF_VIDEO_ENCODER_FRAMERATE, frameRate);
+        writer.Required(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, amf_int64(0));
+        writer.Optional(AMF_VIDEO_ENCODER_IDR_PERIOD, gopSize);
+        writer.Optional(AMF_VIDEO_ENCODER_INSERT_AUD, false);
+        writer.Optional(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PROFILE, colorProfile);
+        writer.Optional(AMF_VIDEO_ENCODER_OUTPUT_TRANSFER_CHARACTERISTIC, transfer);
+        writer.Optional(AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, primaries);
+        writer.Optional(AMF_VIDEO_ENCODER_OUTPUT_FULL_RANGE_COLOR, colorInfo.fullRange);
+        if (hdrMetadata != nullptr) writer.Optional(AMF_VIDEO_ENCODER_INPUT_HDR_METADATA, hdrMetadata);
 
-    result = encoder->Init(format.surfaceFormat, width, height);
-    if (result != AMF_OK) return SetError(buffer, errNoCodec, "Could not open AMD AMF encoder: " + ResultText(result));
-    return SetMagicCookie(buffer);
+        // B-frames are set explicitly (also to 0) so the stream always matches
+        // the reorder depth reported to Resolve.
+        writer.Required(AMF_VIDEO_ENCODER_B_PIC_PATTERN, amf_int64(tuning.bFrames));
+        if (tuning.bFrames > 0) {
+            writer.Optional(AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES, amf_int64(tuning.bFrames));
+            writer.Optional(AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE, tuning.bFrames >= 2);
+            writer.Optional(AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP, tuning.preAnalysis);
+        }
+
+        if (cqp) {
+            writer.Required(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
+                            amf_int64(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP));
+            writer.Required(AMF_VIDEO_ENCODER_QP_I, quality);
+            writer.Required(AMF_VIDEO_ENCODER_QP_P, quality);
+            writer.Optional(AMF_VIDEO_ENCODER_QP_B, quality);
+        } else {
+            amf_int64 mode = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
+            switch (rc) {
+                case RateControl::CBR: mode = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR; break;
+                case RateControl::QVBR: mode = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR; break;
+                case RateControl::HQVBR: mode = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR; break;
+                case RateControl::HQCBR: mode = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR; break;
+                default: break;
+            }
+            writer.Required(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, mode);
+            if (rc == RateControl::QVBR) writer.Required(AMF_VIDEO_ENCODER_QVBR_QUALITY_LEVEL, qvbrQuality);
+            writer.Required(AMF_VIDEO_ENCODER_TARGET_BITRATE, averageBitrate);
+            writer.Required(AMF_VIDEO_ENCODER_PEAK_BITRATE, peakBitrate);
+            writer.Required(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, bufferSize);
+            writer.Optional(AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
+                            amf_int64(tuning.preEncode ? AMF_VIDEO_ENCODER_PREENCODE_ENABLED
+                                                       : AMF_VIDEO_ENCODER_PREENCODE_DISABLED));
+            writer.Optional(AMF_VIDEO_ENCODER_ENABLE_VBAQ, spatialAq && !tuning.preAnalysis);
+        }
+        writer.Optional(AMF_VIDEO_ENCODER_PRE_ANALYSIS_ENABLE, tuning.preAnalysis);
+        applyPreAnalysis();
+    }
+
+    failedProperty = writer.FailedProperty();
+    return writer.Result();
+}
+
+void AMFEncoder::DestroyEncoderComponent() {
+    if (encoder == nullptr) return;
+    encoder->Terminate();
+    encoder->Release();
+    encoder = nullptr;
+}
+
+StatusCode AMFEncoder::ConfigureEncoder(HostBufferRef* buffer, const uint32_t frameRateNum, const uint32_t frameRateDen) {
+    if (factory == nullptr || context == nullptr || settings == nullptr) return errInvalidOperation;
+
+    const EncoderFormat& format = descriptor.formats[formatIndex];
+    const std::vector<Tuning> attempts = BuildTuningAttempts();
+    std::string lastError = "no configuration was tried";
+    for (size_t attempt = 0; attempt < attempts.size(); ++attempt) {
+        const Tuning& tuning = attempts[attempt];
+        DestroyEncoderComponent();
+        AMF_RESULT result = factory->CreateComponent(context, descriptor.amfComponent, &encoder);
+        if (result != AMF_OK || encoder == nullptr) {
+            encoder = nullptr;
+            return SetError(buffer, errNoCodec, "Could not create AMD AMF component: " + ResultText(result));
+        }
+
+        std::string failedProperty;
+        result = ApplyProperties(tuning, frameRateNum, frameRateDen, failedProperty);
+        if (result == AMF_OK) result = encoder->Init(format.surfaceFormat, width, height);
+        if (result == AMF_OK) {
+            activeTuning = tuning;
+            if (IsH264(descriptor)) {
+                // Report the B-frame count the encoder really uses.
+                amf::AMFVariant bFrames;
+                if (encoder->GetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, &bFrames) == AMF_OK) {
+                    activeTuning.bFrames = static_cast<int32_t>(std::clamp<amf_int64>(bFrames.ToInt64(), 0, 16));
+                }
+            }
+            g_Log(logLevelInfo,
+                  "AMF encoder: configured (attempt %zu) rate control %d, pre-analysis %s, look-ahead %d, AQ %d, "
+                  "B-frames %d, colour %d/%d/%d %s range",
+                  attempt + 1, static_cast<int>(activeTuning.rateControl), activeTuning.preAnalysis ? "on" : "off",
+                  activeTuning.lookahead, static_cast<int>(activeTuning.adaptiveQuantization), activeTuning.bFrames,
+                  colorInfo.primaries, colorInfo.transfer, colorInfo.matrix, colorInfo.fullRange ? "full" : "video");
+            return SetMagicCookie(buffer);
+        }
+
+        lastError = failedProperty.empty() ? "Init returned " + ResultText(result)
+                                           : "property " + failedProperty + " returned " + ResultText(result);
+        g_Log(logLevelWarn, "AMF encoder: configuration attempt %zu failed (%s)%s", attempt + 1, lastError.c_str(),
+              attempt + 1 < attempts.size() ? ", retrying with fewer quality tools" : "");
+    }
+    DestroyEncoderComponent();
+    return SetError(buffer, errNoCodec, "Could not open AMD AMF encoder: " + lastError);
 }
 
 StatusCode AMFEncoder::SetMagicCookie(HostBufferRef* buffer) {
@@ -326,23 +622,11 @@ StatusCode AMFEncoder::SetMagicCookie(HostBufferRef* buffer) {
     if (av1) {
         cookieType = MakeFourCC('a', 'v', '1', 'C');
 
-        // AMF exposes the raw sequence-header OBU. Resolve's muxers expect av1C.
-        if (extraSize >= 4 && extraBytes[0] == 0x81) {
-            formattedCookie.assign(extraBytes, extraBytes + extraSize);
-        } else {
-            amf_int64 level = AMF_VIDEO_ENCODER_AV1_LEVEL_4_0;
-            amf::AMFVariant levelValue;
-            if (encoder->GetProperty(AMF_VIDEO_ENCODER_AV1_LEVEL, &levelValue) == AMF_OK) {
-                level = std::clamp(levelValue.ToInt64(), amf_int64(0), amf_int64(31));
-            }
-
-            const bool highBitDepth = descriptor.formats[formatIndex].bitDepth > 8;
-            formattedCookie.reserve(extraSize + 4);
-            formattedCookie.push_back(0x81);  // marker = 1, version = 1
-            formattedCookie.push_back(static_cast<uint8_t>(level));  // Main profile, level from AMF
-            formattedCookie.push_back(static_cast<uint8_t>((highBitDepth ? 0x40 : 0x00) | 0x0c));
-            formattedCookie.push_back(0x00);  // no initial presentation delay
-            formattedCookie.insert(formattedCookie.end(), extraBytes, extraBytes + extraSize);
+        // AMF exposes the raw sequence header OBU; MP4/MOV/MKV need av1C,
+        // built from that header so profile, level and chroma fields match.
+        std::string conversionError;
+        if (!BuildAv1CodecConfigurationRecord(extraBytes, extraSize, formattedCookie, conversionError)) {
+            return SetError(buffer, errFail, conversionError);
         }
         cookieBytes = formattedCookie.data();
         cookieSize = formattedCookie.size();
@@ -395,12 +679,14 @@ StatusCode AMFEncoder::DoOpen(HostBufferRef* buffer) {
 
     settings = std::make_unique<AmfSettings>(descriptor);
     settings->Load(buffer);
+    colorInfo = ReadColorInfo(buffer, commonConfig.IsFullRange() != 0);
+    if (!rowWorkers) rowWorkers = std::make_unique<RowWorkerPool>();
 
-    AMF_RESULT result = AMFInit(AMF_FULL_VERSION, &factory);
-    if (result != AMF_OK || factory == nullptr) {
-        return SetError(buffer, errNoCodec, "Could not load libamfrt64.so.1: " + ResultText(result));
-    }
-    result = factory->CreateContext(&context);
+    std::string runtimeError;
+    factory = GetAmfFactory(runtimeError);
+    if (factory == nullptr) return SetError(buffer, errNoCodec, runtimeError);
+
+    AMF_RESULT result = factory->CreateContext(&context);
     if (result != AMF_OK || context == nullptr) {
         return SetError(buffer, errNoCodec, "Could not create AMD AMF context: " + ResultText(result));
     }
@@ -411,10 +697,6 @@ StatusCode AMFEncoder::DoOpen(HostBufferRef* buffer) {
         return SetError(buffer, errNoCodec, "Could not initialize AMD AMF Vulkan context: " + ResultText(result));
     }
 
-    result = factory->CreateComponent(context, descriptor.amfComponent, &encoder);
-    if (result != AMF_OK || encoder == nullptr) {
-        return SetError(buffer, errNoCodec, "Could not create AMD AMF component: " + ResultText(result));
-    }
     if (const StatusCode status = ConfigureEncoder(buffer, frameRateNum, frameRateDen); status != errNone) {
         ReleaseResources();
         return status;
@@ -428,10 +710,13 @@ StatusCode AMFEncoder::DoOpen(HostBufferRef* buffer) {
         return status;
     }
 
+    dtsGenerator.Reset(activeTuning.bFrames);
     const uint8_t multipass = 0;
-    const uint32_t temporalReordering = 0;
+    const uint32_t temporalReordering = static_cast<uint32_t>(activeTuning.bFrames);
     buffer->SetProperty(pIOPropMultiPass, propTypeUInt8, &multipass, 1);
     buffer->SetProperty(pIOPropTemporalReordering, propTypeUInt32, &temporalReordering, 1);
+    g_Log(logLevelInfo, "AMF encoder: opened %dx%d at %u/%u fps, %u conversion threads", width, height, frameRateNum,
+          frameRateDen, rowWorkers->ThreadCount());
     return errNone;
 }
 
@@ -465,10 +750,16 @@ StatusCode AMFEncoder::InitializeSurfacePool(HostBufferRef* errorBuffer) {
         return SetError(errorBuffer, errAlloc, "AMF surface dimensions are too large.");
     }
 
-    std::vector<SurfaceSlot> newPool;
+    const size_t slotBytes = pitch * rows;
+    const size_t wanted = kInitialSurfaceSlots + static_cast<size_t>(std::max(activeTuning.lookahead, 0)) +
+                          static_cast<size_t>(std::max(activeTuning.bFrames, 0)) + kSurfaceSlotSlack;
+    std::vector<std::unique_ptr<SurfaceSlot>> newPool;
     try {
-        newPool.resize(kSurfacePoolSize);
-        for (SurfaceSlot& slot : newPool) slot.bytes.resize(pitch * rows);
+        for (size_t index = 0; index < kInitialSurfaceSlots; ++index) {
+            auto slot = std::make_unique<SurfaceSlot>();
+            slot->bytes.resize(slotBytes);
+            newPool.push_back(std::move(slot));
+        }
     } catch (const std::bad_alloc&) {
         return SetError(errorBuffer, errAlloc, "Could not allocate AMF host surface pool.");
     }
@@ -476,19 +767,35 @@ StatusCode AMFEncoder::InitializeSurfacePool(HostBufferRef* errorBuffer) {
     {
         const std::lock_guard<std::mutex> lock(surfaceMutex);
         surfacePool = std::move(newPool);
+        surfaceBytes = slotBytes;
+        maxSurfaceSlots = std::clamp(wanted, kInitialSurfaceSlots, kMaximumSurfaceSlots);
         surfacePitch = static_cast<int>(pitch);
     }
-    g_Log(logLevelInfo, "AMF encoder: initialized %zu reusable host buffers (%d-byte pitch)", kSurfacePoolSize,
-          surfacePitch);
+    g_Log(logLevelInfo, "AMF encoder: %zu host buffers ready, up to %zu on demand (%d-byte pitch)",
+          kInitialSurfaceSlots, maxSurfaceSlots, surfacePitch);
     return errNone;
 }
 
 StatusCode AMFEncoder::AcquireSurface(HostBufferRef* errorBuffer, amf::AMFSurfacePtr& surface) {
     std::unique_lock<std::mutex> lock(surfaceMutex);
-    const bool ready = surfaceAvailable.wait_for(lock, kSurfaceWaitTimeout, [this] {
-        if (stopOutput || outputFailed) return true;
+    const auto hasFreeSlot = [this] {
         return std::any_of(surfacePool.begin(), surfacePool.end(),
-                           [](const SurfaceSlot& slot) { return slot.available; });
+                           [](const std::unique_ptr<SurfaceSlot>& slot) { return slot->available; });
+    };
+    if (!hasFreeSlot() && surfacePool.size() < maxSurfaceSlots) {
+        // The encoder is holding every buffer (look-ahead / B-frames): add one
+        // instead of stalling the export.
+        try {
+            auto slot = std::make_unique<SurfaceSlot>();
+            slot->bytes.resize(surfaceBytes);
+            surfacePool.push_back(std::move(slot));
+        } catch (const std::bad_alloc&) {
+            g_Log(logLevelWarn, "AMF encoder: could not grow the host buffer pool beyond %zu", surfacePool.size());
+        }
+    }
+    const bool ready = surfaceAvailable.wait_for(lock, kSurfaceWaitTimeout, [&] {
+        if (stopOutput || outputFailed) return true;
+        return hasFreeSlot();
     });
     if (!ready) {
         return SetError(errorBuffer, errAlloc, "Timed out waiting for a reusable AMF input surface.");
@@ -498,20 +805,20 @@ StatusCode AMFEncoder::AcquireSurface(HostBufferRef* errorBuffer, amf::AMFSurfac
         return SetError(errorBuffer, errFail, GetOutputError());
     }
 
-    for (SurfaceSlot& slot : surfacePool) {
-        if (!slot.available) continue;
-        slot.available = false;
+    for (const std::unique_ptr<SurfaceSlot>& slot : surfacePool) {
+        if (!slot->available) continue;
+        slot->available = false;
         amf::AMFSurface* rawSurface = nullptr;
         const EncoderFormat& format = descriptor.formats[formatIndex];
         const AMF_RESULT result = context->CreateSurfaceFromHostNative(
-            format.surfaceFormat, width, height, surfacePitch, height, slot.bytes.data(), &rawSurface, this);
+            format.surfaceFormat, width, height, surfacePitch, height, slot->bytes.data(), &rawSurface, this);
         if (result != AMF_OK || rawSurface == nullptr) {
-            slot.available = true;
+            slot->available = true;
             lock.unlock();
             surfaceAvailable.notify_one();
             return SetError(errorBuffer, errAlloc, "Could not wrap reusable AMF host surface: " + ResultText(result));
         }
-        slot.activeSurface = rawSurface;
+        slot->activeSurface = rawSurface;
         surface.Attach(rawSurface);
         return errNone;
     }
@@ -522,10 +829,10 @@ void AMFEncoder::ReleaseSurface(amf::AMFSurface* surface) {
     if (surface == nullptr) return;
     {
         const std::lock_guard<std::mutex> lock(surfaceMutex);
-        for (SurfaceSlot& slot : surfacePool) {
-            if (slot.activeSurface != surface) continue;
-            slot.activeSurface = nullptr;
-            slot.available = true;
+        for (const std::unique_ptr<SurfaceSlot>& slot : surfacePool) {
+            if (slot->activeSurface != surface) continue;
+            slot->activeSurface = nullptr;
+            slot->available = true;
             break;
         }
     }
@@ -539,6 +846,8 @@ void AMF_STD_CALL AMFEncoder::OnSurfaceDataRelease(amf::AMFSurface* surface) {
 void AMFEncoder::ClearSurfacePool() {
     const std::lock_guard<std::mutex> lock(surfaceMutex);
     surfacePool.clear();
+    surfaceBytes = 0;
+    maxSurfaceSlots = 0;
     surfacePitch = 0;
 }
 
@@ -661,126 +970,127 @@ StatusCode AMFEncoder::CopyInputFrame(HostBufferRef* buffer, amf::AMFSurfacePtr&
     auto* destinationUv = static_cast<uint8_t*>(uvPlane->GetNative());
     const size_t destinationYPitch = static_cast<size_t>(yPlane->GetHPitch());
     const size_t destinationUvPitch = static_cast<size_t>(uvPlane->GetHPitch());
+    const size_t frameWidth = static_cast<size_t>(width);
+    const int chromaRows = height / 2;
+    RowWorkerPool& workers = *rowWorkers;
+
     if (rgb16Input) {
-        ConvertRgb16ToP010(source, rgb16RowBytes, destinationY, destinationYPitch, destinationUv,
-                           destinationUvPitch, width, height, commonConfig.IsFullRange());
+        const bool fullRange = colorInfo.fullRange;
+        const YuvMatrix matrix = colorInfo.ConversionMatrix();
+        workers.Run(chromaRows, [&](const int begin, const int end) {
+            ConvertRgb16ToP010Rows(source, rgb16RowBytes, destinationY, destinationYPitch, destinationUv,
+                                   destinationUvPitch, width, height, fullRange, matrix, begin, end);
+        });
     } else if (!packed422Input) {
-        for (int row = 0; row < height; ++row) {
-            uint8_t* destinationRow = destinationY + static_cast<size_t>(row) * destinationYPitch;
-            const uint8_t* sourceRow = source + static_cast<size_t>(row) * rowBytes;
-            if (leftAlign10Bit) {
-                for (size_t column = 0; column < static_cast<size_t>(width); ++column) {
-                    uint16_t sample = 0;
-                    std::memcpy(&sample, sourceRow + column * 2, sizeof(sample));
-                    sample = static_cast<uint16_t>(std::min<uint16_t>(sample, 1023) << 6);
-                    std::memcpy(destinationRow + column * 2, &sample, sizeof(sample));
+        workers.Run(height, [&](const int begin, const int end) {
+            for (int row = begin; row < end; ++row) {
+                uint8_t* destinationRow = destinationY + static_cast<size_t>(row) * destinationYPitch;
+                const uint8_t* sourceRow = source + static_cast<size_t>(row) * rowBytes;
+                if (leftAlign10Bit) {
+                    ShiftTo10BitMsb(sourceRow, destinationRow, frameWidth);
+                } else {
+                    std::memcpy(destinationRow, sourceRow, rowBytes);
                 }
-            } else {
-                std::memcpy(destinationRow, sourceRow, rowBytes);
             }
-        }
+        });
     } else {
         const size_t macropixelBytes = bytesPerComponent * 4;
-        for (int row = 0; row < height; ++row) {
-            uint8_t* destinationRow = destinationY + static_cast<size_t>(row) * destinationYPitch;
-            const uint8_t* sourceRow = source + static_cast<size_t>(row) * sourcePackedStride;
-            for (size_t column = 0; column < static_cast<size_t>(width) / 2; ++column) {
-                const uint8_t* sourceMacropixel = sourceRow + column * macropixelBytes;
-                if (leftAlign10Bit) {
-                    uint16_t y0 = 0;
-                    uint16_t y1 = 0;
-                    std::memcpy(&y0, sourceMacropixel + bytesPerComponent, sizeof(y0));
-                    std::memcpy(&y1, sourceMacropixel + bytesPerComponent * 3, sizeof(y1));
-                    y0 = static_cast<uint16_t>(std::min<uint16_t>(y0, 1023) << 6);
-                    y1 = static_cast<uint16_t>(std::min<uint16_t>(y1, 1023) << 6);
-                    std::memcpy(destinationRow + (column * 2) * bytesPerComponent, &y0, sizeof(y0));
-                    std::memcpy(destinationRow + (column * 2 + 1) * bytesPerComponent, &y1, sizeof(y1));
-                } else {
-                    std::memcpy(destinationRow + (column * 2) * bytesPerComponent,
-                                sourceMacropixel + bytesPerComponent, bytesPerComponent);
-                    std::memcpy(destinationRow + (column * 2 + 1) * bytesPerComponent,
-                                sourceMacropixel + bytesPerComponent * 3, bytesPerComponent);
+        workers.Run(height, [&](const int begin, const int end) {
+            for (int row = begin; row < end; ++row) {
+                uint8_t* destinationRow = destinationY + static_cast<size_t>(row) * destinationYPitch;
+                const uint8_t* sourceRow = source + static_cast<size_t>(row) * sourcePackedStride;
+                for (size_t column = 0; column < frameWidth / 2; ++column) {
+                    const uint8_t* sourceMacropixel = sourceRow + column * macropixelBytes;
+                    if (leftAlign10Bit) {
+                        ShiftTo10BitMsb(sourceMacropixel + bytesPerComponent,
+                                        destinationRow + (column * 2) * bytesPerComponent, 1);
+                        ShiftTo10BitMsb(sourceMacropixel + bytesPerComponent * 3,
+                                        destinationRow + (column * 2 + 1) * bytesPerComponent, 1);
+                    } else {
+                        std::memcpy(destinationRow + (column * 2) * bytesPerComponent,
+                                    sourceMacropixel + bytesPerComponent, bytesPerComponent);
+                        std::memcpy(destinationRow + (column * 2 + 1) * bytesPerComponent,
+                                    sourceMacropixel + bytesPerComponent * 3, bytesPerComponent);
+                    }
                 }
             }
-        }
+        });
     }
+
     if (!rgb16Input && semiPlanarInput) {
         const uint8_t* sourceUv = source + lumaBytes;
-        for (int row = 0; row < height / 2; ++row) {
-            uint8_t* destinationRow = destinationUv + static_cast<size_t>(row) * destinationUvPitch;
-            const uint8_t* sourceRow = sourceUv + static_cast<size_t>(row) * rowBytes;
-            if (leftAlign10Bit) {
-                for (size_t column = 0; column < static_cast<size_t>(width); ++column) {
-                    uint16_t sample = 0;
-                    std::memcpy(&sample, sourceRow + column * 2, sizeof(sample));
-                    sample = static_cast<uint16_t>(std::min<uint16_t>(sample, 1023) << 6);
-                    std::memcpy(destinationRow + column * 2, &sample, sizeof(sample));
+        workers.Run(chromaRows, [&](const int begin, const int end) {
+            for (int row = begin; row < end; ++row) {
+                uint8_t* destinationRow = destinationUv + static_cast<size_t>(row) * destinationUvPitch;
+                const uint8_t* sourceRow = sourceUv + static_cast<size_t>(row) * rowBytes;
+                if (leftAlign10Bit) {
+                    ShiftTo10BitMsb(sourceRow, destinationRow, frameWidth);
+                } else {
+                    std::memcpy(destinationRow, sourceRow, rowBytes);
                 }
-            } else {
-                std::memcpy(destinationRow, sourceRow, rowBytes);
             }
-        }
+        });
     } else if (!rgb16Input && planarInput) {
-        const size_t chromaWidth = static_cast<size_t>(width) / 2;
+        const size_t chromaWidth = frameWidth / 2;
         const size_t chromaRowBytes = chromaWidth * bytesPerComponent;
         const uint8_t* sourceU = source + lumaBytes;
         const uint8_t* sourceV = sourceU + chromaPlaneBytes;
-        for (int row = 0; row < height / 2; ++row) {
-            uint8_t* destinationRow = destinationUv + static_cast<size_t>(row) * destinationUvPitch;
-            const uint8_t* sourceURow = sourceU + static_cast<size_t>(row) * chromaRowBytes;
-            const uint8_t* sourceVRow = sourceV + static_cast<size_t>(row) * chromaRowBytes;
-            for (size_t column = 0; column < chromaWidth; ++column) {
-                if (leftAlign10Bit) {
-                    uint16_t u = 0;
-                    uint16_t v = 0;
-                    std::memcpy(&u, sourceURow + column * 2, sizeof(u));
-                    std::memcpy(&v, sourceVRow + column * 2, sizeof(v));
-                    u = static_cast<uint16_t>(std::min<uint16_t>(u, 1023) << 6);
-                    v = static_cast<uint16_t>(std::min<uint16_t>(v, 1023) << 6);
-                    std::memcpy(destinationRow + column * 4, &u, sizeof(u));
-                    std::memcpy(destinationRow + column * 4 + 2, &v, sizeof(v));
-                } else {
-                    std::memcpy(destinationRow + (column * 2) * bytesPerComponent,
-                                sourceURow + column * bytesPerComponent, bytesPerComponent);
-                    std::memcpy(destinationRow + (column * 2 + 1) * bytesPerComponent,
-                                sourceVRow + column * bytesPerComponent, bytesPerComponent);
-                }
-            }
-        }
-    } else if (!rgb16Input && packed422Input) {
-        const size_t macropixelBytes = bytesPerComponent * 4;
-        for (int row = 0; row < height / 2; ++row) {
-            uint8_t* destinationRow = destinationUv + static_cast<size_t>(row) * destinationUvPitch;
-            const uint8_t* sourceTop = source + static_cast<size_t>(row * 2) * sourcePackedStride;
-            const uint8_t* sourceBottom = sourceTop + sourcePackedStride;
-            for (size_t column = 0; column < static_cast<size_t>(width) / 2; ++column) {
-                const uint8_t* top = sourceTop + column * macropixelBytes;
-                const uint8_t* bottom = sourceBottom + column * macropixelBytes;
-                if (bytesPerComponent == 1) {
-                    destinationRow[column * 2] =
-                        static_cast<uint8_t>((static_cast<unsigned>(top[0]) + bottom[0] + 1) / 2);
-                    destinationRow[column * 2 + 1] =
-                        static_cast<uint8_t>((static_cast<unsigned>(top[2]) + bottom[2] + 1) / 2);
-                } else {
-                    uint16_t topU = 0;
-                    uint16_t bottomU = 0;
-                    uint16_t topV = 0;
-                    uint16_t bottomV = 0;
-                    std::memcpy(&topU, top, sizeof(topU));
-                    std::memcpy(&bottomU, bottom, sizeof(bottomU));
-                    std::memcpy(&topV, top + bytesPerComponent * 2, sizeof(topV));
-                    std::memcpy(&bottomV, bottom + bytesPerComponent * 2, sizeof(bottomV));
-                    uint16_t outputU = static_cast<uint16_t>((static_cast<uint32_t>(topU) + bottomU + 1) / 2);
-                    uint16_t outputV = static_cast<uint16_t>((static_cast<uint32_t>(topV) + bottomV + 1) / 2);
+        workers.Run(chromaRows, [&](const int begin, const int end) {
+            for (int row = begin; row < end; ++row) {
+                uint8_t* destinationRow = destinationUv + static_cast<size_t>(row) * destinationUvPitch;
+                const uint8_t* sourceURow = sourceU + static_cast<size_t>(row) * chromaRowBytes;
+                const uint8_t* sourceVRow = sourceV + static_cast<size_t>(row) * chromaRowBytes;
+                for (size_t column = 0; column < chromaWidth; ++column) {
+                    uint8_t* destinationU = destinationRow + (column * 2) * bytesPerComponent;
+                    uint8_t* destinationV = destinationRow + (column * 2 + 1) * bytesPerComponent;
                     if (leftAlign10Bit) {
-                        outputU = static_cast<uint16_t>(std::min<uint16_t>(outputU, 1023) << 6);
-                        outputV = static_cast<uint16_t>(std::min<uint16_t>(outputV, 1023) << 6);
+                        ShiftTo10BitMsb(sourceURow + column * 2, destinationU, 1);
+                        ShiftTo10BitMsb(sourceVRow + column * 2, destinationV, 1);
+                    } else {
+                        std::memcpy(destinationU, sourceURow + column * bytesPerComponent, bytesPerComponent);
+                        std::memcpy(destinationV, sourceVRow + column * bytesPerComponent, bytesPerComponent);
                     }
-                    std::memcpy(destinationRow + column * 4, &outputU, sizeof(outputU));
-                    std::memcpy(destinationRow + column * 4 + 2, &outputV, sizeof(outputV));
                 }
             }
-        }
+        });
+    } else if (!rgb16Input && packed422Input) {
+        // 4:2:2 -> 4:2:0: chroma stays co-sited horizontally and moves between
+        // the two source rows vertically, which is where 4:2:0 expects it.
+        const size_t macropixelBytes = bytesPerComponent * 4;
+        workers.Run(chromaRows, [&](const int begin, const int end) {
+            for (int row = begin; row < end; ++row) {
+                uint8_t* destinationRow = destinationUv + static_cast<size_t>(row) * destinationUvPitch;
+                const uint8_t* sourceTop = source + static_cast<size_t>(row * 2) * sourcePackedStride;
+                const uint8_t* sourceBottom = sourceTop + sourcePackedStride;
+                for (size_t column = 0; column < frameWidth / 2; ++column) {
+                    const uint8_t* top = sourceTop + column * macropixelBytes;
+                    const uint8_t* bottom = sourceBottom + column * macropixelBytes;
+                    if (bytesPerComponent == 1) {
+                        destinationRow[column * 2] =
+                            static_cast<uint8_t>((static_cast<unsigned>(top[0]) + bottom[0] + 1) / 2);
+                        destinationRow[column * 2 + 1] =
+                            static_cast<uint8_t>((static_cast<unsigned>(top[2]) + bottom[2] + 1) / 2);
+                    } else {
+                        uint16_t topU = 0;
+                        uint16_t bottomU = 0;
+                        uint16_t topV = 0;
+                        uint16_t bottomV = 0;
+                        std::memcpy(&topU, top, sizeof(topU));
+                        std::memcpy(&bottomU, bottom, sizeof(bottomU));
+                        std::memcpy(&topV, top + bytesPerComponent * 2, sizeof(topV));
+                        std::memcpy(&bottomV, bottom + bytesPerComponent * 2, sizeof(bottomV));
+                        uint16_t outputU = static_cast<uint16_t>((static_cast<uint32_t>(topU) + bottomU + 1) / 2);
+                        uint16_t outputV = static_cast<uint16_t>((static_cast<uint32_t>(topV) + bottomV + 1) / 2);
+                        if (leftAlign10Bit) {
+                            outputU = static_cast<uint16_t>(std::min<uint16_t>(outputU, 1023) << 6);
+                            outputV = static_cast<uint16_t>(std::min<uint16_t>(outputV, 1023) << 6);
+                        }
+                        std::memcpy(destinationRow + column * 4, &outputU, sizeof(outputU));
+                        std::memcpy(destinationRow + column * 4 + 2, &outputV, sizeof(outputV));
+                    }
+                }
+            }
+        });
     }
     buffer->UnlockBuffer();
     surface->SetPts(pts);
@@ -854,6 +1164,14 @@ StatusCode AMFEncoder::QueueOutputPacket(amf::AMFData* data) {
         }
         packetBytes = formattedPacket.data();
         packetSize = formattedPacket.size();
+    } else if (IsAv1(descriptor)) {
+        std::string conversionError;
+        if (!ConvertAv1SampleForContainer(packetBytes, packetSize, formattedPacket, conversionError)) {
+            SetOutputError(conversionError);
+            return errFail;
+        }
+        packetBytes = formattedPacket.data();
+        packetSize = formattedPacket.size();
     }
 
     EncodedPacket queued;
@@ -881,7 +1199,12 @@ void AMFEncoder::PollOutput() {
             amf::AMFDataPtr data;
             const AMF_RESULT result = encoder->QueryOutput(&data);
             if (stopOutput) return;
-            if (result == AMF_REPEAT || result == AMF_NEED_MORE_INPUT) continue;
+            if (result == AMF_REPEAT || result == AMF_NEED_MORE_INPUT) {
+                // Nothing ready yet: yield instead of spinning a CPU core that
+                // Resolve needs for rendering.
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                continue;
+            }
             if (result == AMF_EOF) {
                 {
                     const std::lock_guard<std::mutex> lock(outputMutex);
@@ -905,6 +1228,8 @@ void AMFEncoder::PollOutput() {
 
 StatusCode AMFEncoder::EmitPendingPackets(HostBufferRef* errorBuffer) {
     if (m_pCallback == nullptr) return errInvalidOperation;
+    if (!dtsGenerator.CanEmit(drainRequested)) return outputFailed ? SetError(errorBuffer, errFail, GetOutputError())
+                                                                    : errNone;
 
     while (true) {
         EncodedPacket packet;
@@ -928,8 +1253,9 @@ StatusCode AMFEncoder::EmitPendingPackets(HostBufferRef* errorBuffer) {
         std::memcpy(outputData, packet.bytes.data(), packet.bytes.size());
         output.UnlockBuffer();
 
+        const int64_t dts = dtsGenerator.Next(packet.pts);
         output.SetProperty(pIOPropPTS, propTypeInt64, &packet.pts, 1);
-        output.SetProperty(pIOPropDTS, propTypeInt64, &packet.pts, 1);
+        output.SetProperty(pIOPropDTS, propTypeInt64, &dts, 1);
         const uint8_t keyFrame = packet.keyFrame ? 1 : 0;
         output.SetProperty(pIOPropIsKeyFrame, propTypeUInt8, &keyFrame, 1);
 
@@ -998,6 +1324,7 @@ StatusCode AMFEncoder::DoProcess(HostBufferRef* buffer) {
         surface.Release();
         return SetError(buffer, errFail, "Could not submit frame to AMD AMF: " + ResultText(result));
     }
+    dtsGenerator.OnInput(surface->GetPts());
     return EmitPendingPackets(buffer);
 }
 

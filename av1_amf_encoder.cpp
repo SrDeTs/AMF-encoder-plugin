@@ -8,12 +8,11 @@ const EncoderDescriptor Av1AMFEncoder::descriptor = {
     .fourCC = MakeFourCC('a', 'v', '0', '1'),
     .amfComponent = AMFVideoEncoder_AV1,
     .settingsId = "av1",
-    .rateControls = static_cast<int32_t>(RateControl::CQP) | static_cast<int32_t>(RateControl::VBR) |
-                    static_cast<int32_t>(RateControl::CBR),
+    .rateControls = kAllRateControls,
     .qualityMin = 1,
     .qualityDefault = 100,
     .qualityMax = 255,
-    .defaultPreset = 1,
+    .defaultPreset = 0,  // High Quality
     .presets = {{0, "High Quality"}, {1, "Quality"}, {2, "Balanced"}, {3, "Speed"}},
     .formats =
         {
